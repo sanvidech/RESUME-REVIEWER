@@ -1,0 +1,152 @@
+import os
+import google.generativeai as genai
+from pydantic import BaseModel
+from typing import List
+from services.similarity import cosine_similarity
+import re
+import json
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Ensure API key is set, otherwise fall back or error out later
+genai.configure(api_key=os.getenv("GEMINI_API_KEY", ""))
+
+class RewriteSuggestion(BaseModel):
+    original: str
+    suggested: str
+    reason: str
+
+class LlmScores(BaseModel):
+    skills_fit: int
+    experience_fit: int
+    domain_fit: int
+    missing_skills: list[str]
+    strengths: list[str]
+    suggestions: list[str]
+    rewrite_suggestions: list[RewriteSuggestion]
+    ats_warnings: list[str] = [] # Set manually later
+
+class KeywordExtraction(BaseModel):
+    keywords: list[str]
+
+class EngineReviewResult(BaseModel):
+    overall_score: int
+    keyword_score: int
+    semantic_score: int
+    llm_score: int
+    llm_details: LlmScores
+
+def extract_keywords_from_jd(job_description_text: str) -> list[str]:
+    prompt = f"""Extract the hard requirements (skills, tools, certifications, methodologies) from this job description. Return them as a precise list of short keywords.
+JOB DESCRIPTION:
+{job_description_text}
+"""
+    model = genai.GenerativeModel("gemini-2.5-pro")
+    config = genai.GenerationConfig(
+        temperature=0.1,
+        response_mime_type="application/json",
+        response_schema=KeywordExtraction
+    )
+    response = model.generate_content(prompt, generation_config=config)
+    return json.loads(response.text).get("keywords", [])
+
+def calculate_keyword_score(resume_text: str, keywords: list[str]) -> int:
+    if not keywords: return 0
+    matched = 0
+    resume_lower = resume_text.lower()
+    for kw in keywords:
+        if kw.lower() in resume_lower:
+            matched += 1
+    return int((matched / len(keywords)) * 100)
+
+def calculate_semantic_score(resume_text: str, jd_text: str) -> int:
+    try:
+        result = genai.embed_content(
+            model="models/gemini-embedding-2",
+            content=[resume_text, jd_text],
+            task_type="retrieval_document"
+        )
+        embeddings = result['embedding']
+        if len(embeddings) == 2:
+            sim = cosine_similarity(embeddings[0], embeddings[1])
+            score = max(0, min(100, int(sim * 100)))
+            return score
+    except Exception as e:
+        print(f"Embedding error: {e}")
+    return 0
+
+def review_resume(resume_text: str, job_description_text: str, ats_warnings: list[str]) -> EngineReviewResult:
+    jd_keywords = extract_keywords_from_jd(job_description_text)
+    keyword_score = calculate_keyword_score(resume_text, jd_keywords)
+    semantic_score = calculate_semantic_score(resume_text, job_description_text)
+
+    prompt = f"""You are an expert recruiter and resume reviewer. Evaluate how well a
+candidate's resume matches a job description. Be precise and
+evidence-based — do not inflate scores, and do not credit a skill
+unless it is actually stated or clearly implied in the resume.
+
+JOB DESCRIPTION:
+{job_description_text}
+
+RESUME:
+{resume_text}
+
+Score the candidate on these dimensions, 0-100 each:
+1. skills_fit — technical/functional skills match vs required + preferred skills
+2. experience_fit — seniority, years of experience, and role history match
+3. domain_fit — industry/domain background alignment
+
+Also return:
+- missing_skills: required skills from the JD with no evidence in the resume
+- strengths: 2-3 specific strengths that map directly to JD requirements
+- suggestions: 2-3 concrete, actionable resume edits
+- rewrite_suggestions: Find 2 weak or unquantified bullet points in the resume. Provide the "original" text, a "suggested" quantified/action-oriented rewrite, and a short "reason" why it's better.
+"""
+
+    model = genai.GenerativeModel("gemini-2.5-pro")
+    generation_config = genai.GenerationConfig(
+        temperature=0.2,
+        response_mime_type="application/json",
+        response_schema=LlmScores
+    )
+
+    response = model.generate_content(prompt, generation_config=generation_config)
+    llm_details = LlmScores(**json.loads(response.text))
+    llm_details.ats_warnings = ats_warnings
+    
+    llm_avg_score = int((llm_details.skills_fit + llm_details.experience_fit + llm_details.domain_fit) / 3)
+    overall_score = int((keyword_score * 0.3) + (semantic_score * 0.3) + (llm_avg_score * 0.4))
+
+    return EngineReviewResult(
+        overall_score=overall_score,
+        keyword_score=keyword_score,
+        semantic_score=semantic_score,
+        llm_score=llm_avg_score,
+        llm_details=llm_details
+    )
+
+def generate_cover_letter_from_gaps(resume_text: str, jd_text: str, feedback_json: str) -> str:
+    """Generates a tailored cover letter based on the resume, JD, and identified gaps."""
+    prompt = f"""You are an expert career coach writing a highly persuasive cover letter.
+Using the candidate's Resume, the Job Description, and the Feedback generated by an AI reviewer, write a compelling cover letter.
+
+Important instructions:
+1. Emphasize the identified 'strengths' from the feedback.
+2. Address any 'missing_skills' creatively (e.g., by highlighting related skills, willingness to learn, or past fast-learning experiences), but don't draw negative attention to them.
+3. Keep it professional, concise, and modern.
+4. Do NOT use placeholder brackets like [Your Name] if the information can be found in the resume. If it can't be found, leave a clear blank line or generic sign-off.
+
+JOB DESCRIPTION:
+{jd_text}
+
+RESUME:
+{resume_text}
+
+AI REVIEW FEEDBACK:
+{feedback_json}
+"""
+    model = genai.GenerativeModel("gemini-2.5-pro")
+    config = genai.GenerationConfig(temperature=0.7) # Slightly higher temp for creative writing
+    response = model.generate_content(prompt, generation_config=config)
+    return response.text
