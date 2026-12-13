@@ -1,11 +1,18 @@
 # Environments
 .env
+.env.*
+!.env.example
 .venv
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
+
+# Secrets & Keys
+*.pem
+*.key
+*.crt
 
 # Python
 __pycache__/
@@ -32,6 +39,7 @@ share/python-wheels/
 MANIFEST
 
 # SQLite
+*.sqlite
 *.sqlite3
 *.db
 
